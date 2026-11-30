@@ -29,12 +29,21 @@ consult  $0.011319  70.7K tok  (1)
 
 ## Install
 
-1. Open OpenCode
-2. Press `Ctrl+P` (or `Cmd+P` on macOS)
-3. Select **Install Plugins**
-4. Type `opencode-costs` and hit Enter
+Requires OpenCode 2.x. For OpenCode 1.x, use `opencode-costs@1.1.0`.
 
-Done. Costs will appear in the sidebar on your next session.
+```bash
+opencode plugin add opencode-costs
+```
+
+Or add it to `~/.config/opencode/cli.json`:
+
+```json
+{
+  "plugins": ["opencode-costs"]
+}
+```
+
+Costs will appear in the sidebar on your next session.
 
 ## How it works
 

@@ -3,16 +3,15 @@
 // =============================================================================
 // 1. Imports
 // =============================================================================
-import type { TuiPlugin, TuiPluginModule } from "@opencode-ai/plugin/tui";
-import { Show, createEffect, createSignal, onCleanup } from "solid-js";
+import { Plugin } from "@opencode/plugin/tui";
+import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 
 // =============================================================================
 // 2. Constants
 // =============================================================================
 const id = "opencode-costs";
-const SIDEBAR_ORDER = 140;
-const MAX_RETRIES = 3;
-const RETRY_DELAY_MS = 2_000; // doubles each attempt
+const BAR_WIDTH = 10;
+const COLLAPSE_AFTER = 4; // agent rows become collapsible above this count
 
 // =============================================================================
 // 3. Types
@@ -22,11 +21,10 @@ interface SessionInfo {
   parentID?: string;
 }
 
-// As of @opencode-ai/plugin 1.14+ (OpenCode 1.17/1.18), cost and token usage
-// no longer live on the Session object. They live on each assistant message,
+// In OpenCode v2, cost and token usage live on each assistant message,
 // which also carries the `agent` that produced it. We aggregate from there.
 interface AssistantMessageInfo {
-  role: "assistant" | string;
+  type: "assistant" | string;
   agent?: string;
   cost?: number;
   tokens?: {
@@ -53,19 +51,12 @@ interface CostState {
   error?: string;
 }
 
-interface SessionSelectEvent {
-  properties?: { sessionID?: string };
-}
-
-interface TuiSlotProps {
-  session_id?: string;
-}
-
 // =============================================================================
 // 4. Formatting Utilities
 // =============================================================================
-function formatCost(c: number): string {
-  return "$" + c.toFixed(6);
+/** Formats a USD cost: 2 decimals from $1, 4 decimals below. */
+export function formatCost(c: number): string {
+  return "$" + c.toFixed(c >= 1 ? 2 : 4);
 }
 
 function formatTokenCount(n: number): string {
@@ -74,10 +65,10 @@ function formatTokenCount(n: number): string {
   return String(Math.trunc(n));
 }
 
-function formatAgentLine(g: AgentGroup): string {
-  const cost = formatCost(g.cost);
-  const tok = g.tokIn + g.tokOut;
-  return `${g.agent}  ${cost}  ${formatTokenCount(tok)} tok  (${g.messageCount})`;
+/** Splits a cost share (0..1) into the filled and empty parts of a bar. */
+export function shareBar(share: number): { filled: string; empty: string } {
+  const n = Math.round(Math.min(1, Math.max(0, share)) * BAR_WIDTH);
+  return { filled: "█".repeat(n), empty: "░".repeat(BAR_WIDTH - n) };
 }
 
 // =============================================================================
@@ -121,12 +112,12 @@ function gatherSubtree(
 // Aggregates cost/tokens from assistant messages, grouped by the agent that
 // produced each message. Because attribution is per-message (not per-session),
 // this correctly splits costs even when Plan/Build share one session.
-function groupByAgent(
+export function groupByAgent(
   messages: AssistantMessageInfo[],
 ): { agents: AgentGroup[]; totalCost: number; totalTok: number } {
   const byAgent = new Map<string, AgentGroup>();
   for (const m of messages) {
-    if (m.role !== "assistant") continue;
+    if (m.type !== "assistant") continue;
     const agent = m.agent || "other";
     let group = byAgent.get(agent);
     if (!group) {
@@ -147,184 +138,125 @@ function groupByAgent(
 }
 
 // =============================================================================
-// 7. Plugin Entry Point
+// 7. Sidebar Component
 // =============================================================================
-const tui: TuiPlugin = async (api) => {
-  let disposed = false;
-  let loadId = 0;
-  let lastSessionId = "";
+/** Renders per-agent costs for the session and its child sessions. */
+export function CostsSidebar(props: { ctx: Plugin.Context; sessionID: string }) {
+  const sessions = props.ctx.data.session;
+  const [status, setStatus] = createSignal<"loading" | "ready" | "error">("loading");
+  const [error, setError] = createSignal<string>();
 
-  const [state, setState] = createSignal<CostState>({
-    status: "loading",
-    totalCost: 0,
-    totalTok: 0,
-    agents: [],
+  // Session subtree from the host's live store (the session and its children).
+  const subtree = createMemo(() => {
+    const family = sessions.family(sessions.root(props.sessionID));
+    const infos = family
+      .map((sid) => sessions.get(sid))
+      .filter((s): s is NonNullable<typeof s> => !!s);
+    return [...gatherSubtree(props.sessionID, buildSessionIndex(infos))];
   });
 
-  // ---------------------------------------------------------------------------
-  // load() — fetch session data with retry + structured logging
-  // ---------------------------------------------------------------------------
-  async function load(sessionId: string) {
-    if (disposed || !sessionId) return;
-    const myLoadId = ++loadId;
-
-    let lastError: string | undefined;
-
-    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-      try {
-        const dir = api.state.path.directory;
-        const sessionsRes = await api.client.session.list({
-          directory: dir,
-        });
-        if (disposed || myLoadId !== loadId) return;
-
-        const sessions: SessionInfo[] = sessionsRes.data || [];
-        const index = buildSessionIndex(sessions);
-        const subtree = gatherSubtree(sessionId, index);
-
-        // Cost/tokens now live on assistant messages, not on the session.
-        // Fetch messages for every session in the subtree and aggregate.
-        const messages: AssistantMessageInfo[] = [];
-        for (const sid of subtree) {
-          const msgRes = await api.client.session.messages({
-            sessionID: sid,
-            directory: dir,
-          });
-          if (disposed || myLoadId !== loadId) return;
-          for (const entry of msgRes.data || []) {
-            const info = entry?.info as AssistantMessageInfo | undefined;
-            if (info && info.role === "assistant") messages.push(info);
-          }
-        }
-
-        const result = groupByAgent(messages);
-
-        if (disposed || myLoadId !== loadId) return;
-
-        setState({
-          status: "ready",
-          totalCost: result.totalCost,
-          totalTok: result.totalTok,
-          agents: result.agents,
-        });
-        return;
-      } catch (e: unknown) {
-        lastError = e instanceof Error ? e.message : String(e);
-
-        try {
-          await api.client.app.log({
-            service: "opencode-costs",
-            level: "error",
-            message: `Failed to load costs (attempt ${attempt + 1}/${MAX_RETRIES + 1}): ${lastError}`,
-          });
-        } catch {
-          // Logging must not interrupt retries for the original request.
-        }
-
-        if (attempt < MAX_RETRIES) {
-          await new Promise((r) =>
-            setTimeout(r, RETRY_DELAY_MS * Math.pow(2, attempt)),
-          );
-          if (disposed || myLoadId !== loadId) return;
-        }
-      }
-    }
-
-    setState({
-      status: "error",
-      totalCost: 0,
-      totalTok: 0,
-      agents: [],
-      error: lastError || "Failed",
-    });
-  }
-
-  // ---------------------------------------------------------------------------
-  // Reactive effect — event subscriptions
-  // ---------------------------------------------------------------------------
+  // Load messages for every session in the subtree; the store keeps them live.
   createEffect(() => {
-    const u1 = api.event.on("session.created", () => {
-      if (lastSessionId) load(lastSessionId);
-    });
-    const u2 = api.event.on("session.updated", () => {
-      if (lastSessionId) load(lastSessionId);
-    });
-    const u3 = api.event.on("tui.session.select", (e: SessionSelectEvent) => {
-      const newSid = e?.properties?.sessionID;
-      if (newSid) {
-        lastSessionId = newSid;
-        load(newSid);
-      }
-    });
-
-    onCleanup(() => {
-      disposed = true;
-      u1();
-      u2();
-      u3();
-    });
+    const ids = subtree();
+    Promise.all(ids.map((sid) => sessions.message.sync(sid)))
+      .then(() => setStatus("ready"))
+      .catch((e: unknown) => {
+        setError(e instanceof Error ? e.message : String(e));
+        setStatus("error");
+      });
   });
 
-  // ---------------------------------------------------------------------------
-  // UI — sidebar slot
-  // ---------------------------------------------------------------------------
-  api.slots.register({
-    order: SIDEBAR_ORDER,
-    slots: {
-      sidebar_content(_ctx: unknown, props: TuiSlotProps) {
-        const sid = props?.session_id;
-        if (sid && sid !== lastSessionId) {
-          lastSessionId = sid;
-          load(sid);
-        }
+  const state = createMemo<CostState>(() => {
+    if (status() !== "ready") {
+      return { status: status(), totalCost: 0, totalTok: 0, agents: [], error: error() };
+    }
+    const messages = subtree().flatMap(
+      (sid) => sessions.message.list(sid) as AssistantMessageInfo[],
+    );
+    return { status: "ready", ...groupByAgent(messages) };
+  });
 
-        const heading = () => {
-          const s = state();
-          if (s.status === "loading") return "Costs — Loading…";
-          if (s.status === "error") return "Costs — Error";
-          if (!s.agents.length) return "Costs — No data";
-          return (
-            "Costs  " +
-            formatCost(s.totalCost) +
-            "  " +
-            formatTokenCount(s.totalTok) +
-            " tok"
-          );
-        };
+  const theme = () => props.ctx.theme;
 
-        return (
-          <box gap={0}>
-            <text fg={api.theme.current.text}>
-              <b>{heading()}</b>
-            </text>
-            <Show when={state().status === "loading"}>
-              <text fg={api.theme.current.textMuted}>Loading…</text>
-            </Show>
-            <Show when={state().status === "error"}>
-              <text fg={api.theme.current.error}>{state().error || "Unknown error"}</text>
-            </Show>
-            <Show when={state().status === "ready"}>
-              <box gap={0}>
-                {state().agents.map((g) => (
-                  <text fg={api.theme.current.textMuted} wrapMode="none">
-                    {formatAgentLine(g)}
+  // Collapsed/expanded state persists across restarts, like built-in blocks.
+  const [view, setView] = props.ctx.storage.store("view", { initial: { open: true } });
+  const collapsible = () => state().agents.length > COLLAPSE_AFTER;
+  const toggle = () => {
+    if (!collapsible()) return;
+    setView((d) => {
+      d.open = !d.open;
+    }).catch(() => {});
+  };
+
+  // Costs are right-aligned to a shared width so the bars line up.
+  const costWidth = () =>
+    Math.max(0, ...state().agents.map((g) => formatCost(g.cost).length));
+
+  return (
+    <box gap={0}>
+      <box flexDirection="row" gap={1} onMouseDown={toggle}>
+        <Show when={collapsible()}>
+          <text fg={theme().text.base}>{view.open ? "▼" : "▶"}</text>
+        </Show>
+        <text fg={theme().text.base}>
+          <b>Costs</b>
+        </text>
+      </box>
+      <Show when={state().status === "loading"}>
+        <text fg={theme().text.muted}>Loading…</text>
+      </Show>
+      <Show when={state().status === "error"}>
+        <text fg={theme().text.feedback.error.base}>{state().error || "Unknown error"}</text>
+      </Show>
+      <Show when={state().status === "ready"}>
+        <text fg={theme().text.muted} wrapMode="none">
+          {state().agents.length
+            ? `${formatCost(state().totalCost)} · ${formatTokenCount(state().totalTok)} tok`
+            : "No data"}
+        </text>
+        <Show when={!collapsible() || view.open}>
+          <For each={state().agents}>
+            {(g) => {
+              const bar = () =>
+                shareBar(state().totalCost > 0 ? g.cost / state().totalCost : 0);
+              return (
+                <box flexDirection="row" gap={1} minWidth={0}>
+                  <text
+                    fg={theme().text.muted}
+                    wrapMode="none"
+                    truncate
+                    flexGrow={1}
+                    flexShrink={1}
+                    minWidth={0}
+                  >
+                    {g.agent}
                   </text>
-                ))}
-              </box>
-            </Show>
-          </box>
-        );
-      },
-    },
-  });
-};
+                  <text wrapMode="none" flexShrink={0}>
+                    <span style={{ fg: theme().text.base }}>{bar().filled}</span>
+                    <span style={{ fg: theme().text.faint }}>{bar().empty}</span>
+                  </text>
+                  <text fg={theme().text.muted} wrapMode="none" flexShrink={0}>
+                    {formatCost(g.cost).padStart(costWidth())}
+                  </text>
+                </box>
+              );
+            }}
+          </For>
+        </Show>
+      </Show>
+    </box>
+  );
+}
 
 // =============================================================================
-// 8. Module Export
+// 8. Plugin Entry Point & Module Export
 // =============================================================================
-const pluginModule: TuiPluginModule & { id: string } = {
+export default Plugin.define({
   id,
-  tui,
-};
-
-export default pluginModule;
+  setup(ctx) {
+    return ctx.ui.slot({
+      append: "sidebar.content",
+      render: (input) => <CostsSidebar ctx={ctx} sessionID={input.sessionID} />,
+    });
+  },
+});
